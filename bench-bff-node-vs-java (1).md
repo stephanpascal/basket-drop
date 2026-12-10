@@ -1,0 +1,381 @@
+# Benchmarks BFF : Node.js vs Java
+
+> Date : 9–10 décembre 2026
+> Outil : k6 (runner dans le cluster) + métriques CPU/RAM poussées par les pods testés
+> 22 cas mesurés : 3 BFF, latences d'API de 500 ms à 2 s, réponses de 1 Ko et 1 Mo
+
+---
+
+## 0. Synthèse en 30 secondes
+
+- **Node n'est pas plus lent que Java.** La version optimisée (Express pur + undici) tient **1,5 à 6 fois plus de requêtes par pod que Java**, selon la latence de l'API, avec **4 à 9 fois moins de RAM**.
+- **Le BFF Node interne actuel est freiné par deux couches** : son framework (~1,5 ms par requête) et sa lib HTTP (~2 ms par appel). Il fait moins bien que Java à 500 ms, mais mieux dès 2 s.
+- **Java Tomcat est limité par ses 200 threads** : sa capacité vaut **200 ÷ latence de l'API**. Elle s'effondre quand l'API ralentit (−70 % entre 500 ms et 2 s). Node, lui, n'est pas sensible à la latence.
+- **Sur les grosses réponses (1 Mo), la façon de relayer décide de tout** : décoder le JSON effondre Node (< 30 req/s), alors que le **streaming** le remet devant Java (~150 req/s contre ~75, à 2 s).
+- **Le disjoncteur est quasi gratuit (~0,2 ms)** : il faut le garder.
+
+---
+
+## 1. Contexte et conditions
+
+**Objectif :** mesurer ce que coûte un BFF qui relaie une API lente, trouver d'où vient ce coût, et comparer Node et Java sur des bases factuelles. Les API du SI répondent généralement en plus d'une seconde : la série teste donc des latences de 500 ms, 1 s et 2 s, et des réponses de 1 Ko et 1 Mo.
+
+**Conditions communes à tous les tests :**
+
+| Paramètre | Valeur |
+|---|---|
+| Nombre de pods | 1 |
+| CPU | request 100 m, sans limite |
+| RAM | limite 384 Mo pour Node, 1152 Mo pour Java |
+| API simulée (Go) | délai de **500 ms, 1 s ou 2 s**, réponse de **1 Ko ou 1000 Ko** |
+| Réseau | appels de service à service dans le cluster, en HTTP, sans Ingress ni TLS |
+| Paliers | de 100 en 100 req/s, 60 s chacun, avec montées de 10 s |
+| Arrêt | automatique dès que le seuil d'erreurs (`http_req_failed`) est dépassé |
+| Fiabilité | k6 n'a jamais saturé (`k6_sature = non`), métriques CPU/RAM poussées par le pod lui-même |
+
+**Les trois BFF testés :**
+
+| BFF | Description |
+|---|---|
+| **Node framework** (bff02) | BFF Node.js interne : Express + framework interne (`route()`, `BffRequest`, `sendResponse()`) |
+| **Express pur** (bff03) | Node.js + Express seul, sans framework interne |
+| **Java** (bff01) | Spring Boot, Tomcat en configuration par défaut (200 threads) |
+
+**Les variantes de relais testées :**
+
+| Variante | Ce qu'elle fait de la réponse de l'API |
+|---|---|
+| lib interne `@cats-cdr/bff-http` | client HTTP interne, réponse décodée en objet, puis réencodée par `sendResponse()` |
+| undici, framework (`/fake-undici`) | `undici.request()`, réponse lue en texte (`body.text()`), puis envoyée par `sendResponse()` |
+| undici, Express (`/fake-undici`) | `undici.request()`, réponse **décodée** (`body.json()`) puis **réencodée** (`res.json()`) |
+| undici, Express (`/fake-undici-stream`) | `undici.request()`, réponse **relayée en flux** (`pipeline(body, res)`), sans décodage ni copie complète |
+| `fetch` natif, Express (`/fake-fetch`) | `fetch()` intégré à Node |
+
+---
+
+## 2. Les 22 cas testés
+
+| # | BFF | Route | Client / relais | Disjoncteur | Latence API | Taille |
+|---|---|---|---|---|---|---|
+| 1 | Node framework | `/fake-nothing` | aucun (renvoie « OK ») | — | — | — |
+| 2 | Node framework | `/fake` | lib interne | oui | 500 ms | 1 Ko |
+| 3 | Node framework | `/fake-no-cb` | lib interne | non | 500 ms | 1 Ko |
+| 4 | Node framework | `/fake-undici` | undici (texte) | oui | 500 ms | 1 Ko |
+| 5 | Node framework | `/fake-undici-no-cb` | undici (texte) | non | 500 ms | 1 Ko |
+| 6 | Java Tomcat | `/fake` | client Java | — | 500 ms | 1 Ko |
+| 7 | Express pur | `/fake-nothing` | aucun (renvoie « OK ») | — | — | — |
+| 8 | Express pur | `/fake-fetch` | `fetch` natif | non | 500 ms | 1 Ko |
+| 9 | Express pur | `/fake-undici` | undici (JSON) | non | 500 ms | 1 Ko |
+| 10 | Express pur | `/fake-undici` | undici (JSON) | non | 1 s | 1 Ko |
+| 11 | Node framework | `/fake-undici` | undici (texte) | oui | 1 s | 1 Ko |
+| 12 | Java Tomcat | `/fake` | client Java | — | 1 s | 1 Ko |
+| 13 | Java Tomcat | `/fake` | client Java | — | 2 s | 1 Ko |
+| 14 | Node framework | `/fake` | lib interne | oui | 2 s | 1 Ko |
+| 15 | Node framework | `/fake-undici` | undici (texte) | oui | 2 s | 1 Ko |
+| 16 | Express pur | `/fake-undici` | undici (JSON) | non | 2 s | 1 Ko |
+| 17 | Express pur | `/fake-undici` | undici (JSON) | non | 2 s | **1 Mo** |
+| 18 | Node framework | `/fake-undici` | undici (texte) | oui | 2 s | **1 Mo** |
+| 19 | Java Tomcat | `/fake` | client Java | — | 2 s | **1 Mo** |
+| 20 | Java Tomcat | `/fake` | client Java | — | 500 ms | **1 Mo** |
+| 21 | Express pur | `/fake-undici-stream` | undici (**flux**) | non | 500 ms | **1 Mo** |
+| 22 | Express pur | `/fake-undici-stream` | undici (**flux**) | non | 2 s | **1 Mo** |
+
+---
+
+## 3. Résultats détaillés
+
+*Capacité saine : latence p99 proche du délai de l'API, sans erreur. Les valeurs de CPU indiquent la consommation totale du pod au palier indiqué. Les capacités sont données à ±50 req/s près (paliers de 100), et à ±25 % près pour les cas à 1 Mo.*
+
+### 3.1 Réponses de 1 Ko, API à 500 ms (et routes vides)
+
+| # | Cas | Capacité saine (req/s) | Rupture (req/s) | CPU à 200 req/s | CPU à 300 req/s | RAM | Commentaire |
+|---|---|---|---|---|---|---|---|
+| 1 | Framework `/fake-nothing` | ~400 | 500 | 819 m | 982 m | 110–146 Mo | Le framework coûte déjà ~1,5 ms par requête, même sans rien faire. |
+| 2 | Framework `/fake` (lib + disj.) | ~150 | 300 | 1260 m (saturé) | saturé | 118–141 Mo | Pire cas : il cumule le framework et la lib HTTP interne. p95 > 1,1 s dès 200 req/s. |
+| 3 | Framework `/fake-no-cb` (lib) | ~150–180 | 300 | 1217 m | saturé | 116–145 Mo | Même coût que le 2 : la lib est en cause, pas le disjoncteur. |
+| 4 | Framework `/fake-undici` (+ disj.) | ~250 | 400 | 1027 m | 1248 m | 113–149 Mo | Undici divise par deux le coût de l'appel. |
+| 5 | Framework `/fake-undici-no-cb` | ~300 | 400 | 988 m | 1208 m | 111–148 Mo | Le disjoncteur ne coûte que ~0,2 ms. |
+| 6 | **Java Tomcat** | ~300–350 | 500 | 1295 m | 1749 m | 593–682 Mo | Bridé par les 200 threads (400 req/s × 0,5 s = 200), pas par le CPU (2,75 cœurs utilisés). |
+| 7 | Express `/fake-nothing` | ~1100 | 1300 | 496 m | 567 m | 66–104 Mo | Le vrai plancher de Node + Express : ~1 ms par requête à forte charge. |
+| 8 | Express `/fake-fetch` | ~300 | 400 | 998 m | 1197 m | 74–131 Mo | Le `fetch` natif est le client le plus cher (~2,5 ms par appel). |
+| 9 | **Express `/fake-undici`** | **~450–500** | **600** | **760 m** | **917 m** | **72–145 Mo** | Meilleure configuration à 1 Ko, malgré le décodage/réencodage JSON. |
+
+### 3.2 Réponses de 1 Ko, API à 1 s
+
+| # | Cas | Capacité saine (req/s) | Rupture (req/s) | CPU à 200 req/s | CPU à 300 req/s | RAM | Commentaire |
+|---|---|---|---|---|---|---|---|
+| 10 | **Express `/fake-undici`** | **~500–600** | **800** | 693 m | 831 m | 104–166 Mo | Capacité intacte quand l'API ralentit. |
+| 11 | Framework `/fake-undici` (+ disj.) | ~250–300 | ~350–400 | 1000 m | 1211 m | 120–154 Mo | Identique au cas 4. Rupture brutale (36 % d'erreurs) : le disjoncteur s'ouvre. |
+| 12 | Java Tomcat | ~150–190 | 300 | 966 m | ~960 m | 643–671 Mo | Plafond de 200 threads atteint exactement à 200 req/s, CPU sous-utilisé (< 1 cœur). |
+
+### 3.3 Réponses de 1 Ko, API à 2 s
+
+| # | Cas | Capacité saine (req/s) | Rupture (req/s) | CPU à 100 req/s | CPU à 200 req/s | RAM | Commentaire |
+|---|---|---|---|---|---|---|---|
+| 13 | Java Tomcat | ~90–100 | ~150–200 | 598 m | — | 643–665 Mo | Plafond de 200 threads atteint à 100 req/s. Le pod n'utilise que 0,6 cœur : il attend, il ne travaille pas. |
+| 14 | Framework `/fake` (lib + disj.) | ~150 | 300 | 889 m | 1293 m (saturé) | 127–177 Mo | Identique au cas 2. Même non optimisé, Node bat Java d'environ ×1,5. Rupture à 78 % d'erreurs (disjoncteur ouvert). |
+| 15 | Framework `/fake-undici` (+ disj.) | ~200–250 | 300 | 729 m | 1078 m | 124–193 Mo | Quasi stable (−10 à 15 % par rapport à 500 ms, plus de requêtes en vol). |
+| 16 | **Express `/fake-undici`** | **~500–600** | **700–800** | 525 m | 775 m | **74–295 Mo** | Capacité identique à 1 s. La RAM monte près de la rupture (~1400 requêtes en vol). |
+
+### 3.4 Réponses de 1 Mo
+
+| # | Cas | Latence API | Capacité saine (req/s) | Rupture (req/s) | CPU mesuré | CPU par requête | RAM | Commentaire |
+|---|---|---|---|---|---|---|---|---|
+| 17 | Express `/fake-undici` (JSON) | 2 s | **< 30** | ~30 | 1173 m à ~30 req/s | ~39 ms | 270 Mo | `JSON.parse` + `JSON.stringify` de 1 Mo bloquent le thread JS : p95 à 4,9 s dès 30 req/s. |
+| 18 | Framework `/fake-undici` (texte) | 2 s | ~30–50 | 50–70 | 1119 m à ~30 req/s, 1900 m à la rupture | ~37 ms | 149–167 Mo | Sans décodage JSON, il fait mieux qu'Express (JSON), malgré le framework. |
+| 19 | Java Tomcat | 2 s | ~75 | 100 | 935 m à ~30 req/s, 1927 m à ~74, 3256 m à 100 | ~26 ms | 646–673 Mo | Le multithreading répartit le travail. Deux limites coïncident à 100 req/s : threads (200 ÷ 2 s) et CPU. |
+| 20 | Java Tomcat | 500 ms | ~100 | 150–200, **crash du pod** | ~3,2 cœurs (Grafana) | — | non mesurée | Limité par le CPU et la mémoire. **Le pod redémarre** (OOM ou sonde de vie). Push des métriques Java absent sur ce run. |
+| 21 | **Express `/fake-undici-stream`** | 500 ms | **~100–130** | 150–200 | **997 m à 100 req/s**, 1338 m à ~150 | **~10 ms** | **87 Mo à 100 req/s** (274 à la rupture) | Le streaming divise le coût par requête par ~4. Le pod survit à la rupture. |
+| 22 | **Express `/fake-undici-stream`** | 2 s | **~150** | **200** | **1020 m à 100 req/s, 1185 m à ~147** | **~8 ms** | **77–150 Mo** | Meilleur cas à 1 Mo : ×2 Java par pod, ×3 par cœur. |
+
+*Note : un premier run Java à 500 ms et 1 Mo, lancé 45 s après la rupture du run précédent, a échoué en 32 s avec des erreurs en moins de 1 ms (pod indisponible). Il a été écarté et refait (cas 20).*
+
+---
+
+## 4. D'où vient le coût : décomposition par requête
+
+Chaque ligne est obtenue en soustrayant deux tests qui ne diffèrent que d'un élément (mesures à 200 req/s, API à 500 ms, 1 Ko).
+
+| Élément | Coût CPU par requête | Calcul |
+|---|---|---|
+| Node + Express + cluster | ~1 ms à forte charge | cas 7 |
+| **Framework interne** (`route`, `sendResponse`, middlewares) | **~1,6 ms** | cas 1 − cas 7 |
+| Appel via la **lib interne** | **~2,0 ms** | cas 3 − cas 1 |
+| Appel via le **`fetch` natif** | **~2,5 ms** | cas 8 − cas 7 |
+| Appel via **undici** | **~0,9 à 1,3 ms** | cas 5 − cas 1 ; cas 9 − cas 7 |
+| **Disjoncteur** | **~0,2 ms** | cas 2 − cas 3 ; cas 4 − cas 5 |
+
+**À 1 Mo, le contenu domine tout** (mesures à ~30–150 req/s) :
+
+| Façon de relayer 1 Mo | CPU par requête |
+|---|---|
+| Express, décodage JSON + réencodage | ~39 ms |
+| Framework, texte | ~37 ms |
+| Java Tomcat | ~26 ms (réparti sur plusieurs cœurs) |
+| **Express, streaming** | **~8–10 ms** |
+
+*Remarque : à 1 Ko, la route Express `/fake-undici` décodait et réencodait déjà le JSON. Les cas 9, 10 et 16 sont donc légèrement pessimistes ; le streaming n'a pas été mesuré à 1 Ko.*
+
+---
+
+## 5. Effet de la latence de l'API
+
+### 5.1 Capacité saine selon la latence (req/s par pod, 1 Ko)
+
+| BFF | 500 ms | 1 s | 2 s | Évolution 500 ms → 2 s |
+|---|---|---|---|---|
+| **Java Tomcat** | ~300–350 | ~150–190 | ~90–100 | **−70 %** |
+| Node framework + lib interne | ~150 | (non testé) | ~150 | stable |
+| Node framework + undici | ~250 | ~250–300 | ~200–250 | −10 à 15 % |
+| **Express pur + undici** | ~450–500 | ~500–600 | ~500–600 | **stable** |
+
+### 5.2 Pourquoi les deux technologies réagissent à l'opposé
+
+- **Java Tomcat** attribue un thread à chaque requête pendant toute la durée de l'appel à l'API. Sa capacité vaut donc **200 threads ÷ latence** : 400 req/s à 500 ms, 200 à 1 s, 100 à 2 s. Les mesures tombent exactement sur ces valeurs. Plus l'API est lente, plus le pod attend, et moins il utilise son CPU (2,75 cœurs à 500 ms, 0,6 cœur à 2 s).
+- **Node** ne bloque rien pendant l'attente : une requête en attente ne coûte qu'un peu de mémoire. Sa capacité dépend seulement du **CPU consommé par requête**, qui ne change pas avec la latence. Seule la RAM augmente, car il y a plus de requêtes en vol.
+
+---
+
+## 6. Comparatif par scénario
+
+### 6.1 Capacité saine par pod (req/s)
+
+| Version | 1 Ko · 500 ms | 1 Ko · 1 s | 1 Ko · 2 s | 1 Mo · 500 ms | 1 Mo · 2 s |
+|---|---|---|---|---|---|
+| Node framework + lib interne (actuel) | ~150 | — | ~150 | — | — |
+| Node framework + undici | ~250–300 | ~250–300 | ~200–250 | — | ~30–50 (texte) |
+| Express pur + `fetch` | ~300 | — | — | — | — |
+| Express pur + undici (JSON) | ~450–500 | ~500–600 | ~500–600 | — | < 30 |
+| **Express pur + undici (streaming)** | — | — | — | **~100–130** | **~150** |
+| Java Tomcat | ~300–350 | ~150–190 | ~90–100 | ~100 (crash au-delà) | ~75 |
+| **Meilleure version** | **Express + undici** | **Express + undici** | **Express + undici** | **Express streaming** (≈ Java, sans crash) | **Express streaming** |
+
+### 6.2 Ratio par rapport à Java Tomcat (par pod)
+
+| Version | 1 Ko · 500 ms | 1 Ko · 1 s | 1 Ko · 2 s | 1 Mo · 500 ms | 1 Mo · 2 s |
+|---|---|---|---|---|---|
+| Node framework + lib interne | ×0,5 | — | ×1,5 | — | — |
+| Node framework + undici | ×0,8 | ×1,5 | ×2,2–2,5 | — | ×0,5 |
+| Express pur + undici (JSON) | ×1,5 | ×3 | ×5–6 | — | < ×0,4 |
+| **Express pur + undici (streaming)** | — | — | — | **×1–1,3** | **×2** |
+
+### 6.3 Efficacité par cœur de CPU (req/s par cœur, à la limite saine)
+
+| Version | 1 Ko · 500 ms | 1 Mo · 2 s |
+|---|---|---|
+| Node framework + lib interne | ~120 | — |
+| Node framework + undici | ~240 | ~27–40 |
+| Express pur + undici (JSON) | ~500 | ~25 |
+| **Express pur + undici (streaming)** | — | **~125** |
+| Java Tomcat | ~190 | ~38 |
+
+### 6.4 RAM par pod
+
+| Version | 1 Ko | 1 Mo |
+|---|---|---|
+| Node framework | 110–193 Mo | 149–167 Mo |
+| Express pur (JSON) | 66–295 Mo | 270 Mo |
+| **Express pur (streaming)** | — | **77–150 Mo** |
+| Java Tomcat | 593–682 Mo | 646–673 Mo |
+
+---
+
+## 7. Conclusion
+
+### 7.1 Framework interne contre Express pur : le framework est le premier frein à 1 Ko
+
+| Fonction | Framework interne | Express pur | Écart |
+|---|---|---|---|
+| Route vide : capacité | ~400 req/s | ~1100 req/s | **×2,75** |
+| Appel undici à 500 ms | ~250–300 req/s | ~450–500 req/s | ×1,6–1,8 |
+| Appel undici à 1 s | ~250–300 req/s | ~500–600 req/s | **×2** |
+| Appel undici à 2 s | ~200–250 req/s | ~500–600 req/s | **×2,4** |
+
+- Le framework ajoute un **coût fixe d'environ 1,5 ms à chaque requête**, quelle que soit la route. Sur des routes légères, il **divise la capacité par 2 à 3**.
+- **À 1 Mo, la hiérarchie s'inverse** : le framework (en texte) fait mieux qu'Express avec décodage JSON, parce que le traitement du contenu coûte bien plus que le framework.
+- **Le framework ne permet pas le streaming** : `sendResponse()` reçoit une chaîne ou un objet. Sur de grosses réponses, il ne peut donc pas atteindre le niveau d'Express en streaming.
+- Le framework a une valeur (homogénéité, sécurité, conventions). L'enjeu est de **trouver ce qui coûte à l'intérieur** et d'**ajouter un mode « relais de flux »**, pas forcément de le supprimer.
+
+### 7.2 Le client HTTP pèse autant que le framework
+
+| Client | Coût par appel (1 Ko) |
+|---|---|
+| **undici `request()`** | ~1 ms |
+| lib interne `@cats-cdr/bff-http` | ~2 ms |
+| `fetch` natif | ~2,5 ms |
+
+- **Le `fetch` natif, bien que standard, est le plus coûteux**, à cause de sa couche de compatibilité navigateur (flux Web).
+- **Undici est le seul client qui laisse Node exprimer sa capacité.**
+
+### 7.3 La façon de relayer la réponse décide de tout sur les gros contenus
+
+| Relais de 1 Mo (2 s) | Capacité | CPU par requête |
+|---|---|---|
+| Express, décodage JSON | < 30 req/s | ~39 ms |
+| Framework, texte | ~30–50 req/s | ~37 ms |
+| Java Tomcat | ~75 req/s | ~26 ms |
+| **Express, streaming** | **~150 req/s** | **~8 ms** |
+
+- `JSON.parse` et `JSON.stringify` **bloquent le thread unique de Node** pendant toute leur durée : la latence explose avant même la saturation du CPU.
+- Le **streaming** relaie les octets sans décodage ni copie complète : **×5 de capacité** par rapport au décodage JSON, et une RAM quasi plate.
+- **Règle : un BFF Node qui relaie sans transformer doit relayer en flux. S'il doit transformer, il ne doit décoder que ce dont il a besoin.**
+
+### 7.4 Le disjoncteur est quasiment gratuit
+
+Il coûte environ 0,2 ms par requête, soit moins de 5 %. Face à des API qui répondent en plus d'une seconde, la protection qu'il apporte vaut largement ce prix. **Il faut le garder.**
+
+### 7.5 Node contre Java : quel Node, et quelle API ?
+
+- **À 500 ms et 1 Ko, Java bat le BFF Node actuel d'un facteur 2**, mais pas parce que Node est lent : c'est à cause du framework interne et de la lib HTTP interne.
+- **Dès 1 s, le rapport s'inverse.** À 2 s, qui correspond aux API réelles du SI, **même le BFF Node actuel, sans aucune optimisation, dépasse Java** (×1,5), et Express + undici atteint **×5 à 6**.
+- **À 1 Mo, Java garde l'avantage tant que Node décode le JSON**, grâce au multithreading. **Avec le streaming, Node repasse devant** : ×2 par pod à 2 s, ×3 par cœur, avec 4 à 5 fois moins de RAM.
+- **Les deux ne cassent pas de la même façon** :
+  - Node sature son unique thread JS (plafond vers 1,2–1,3 cœur) : il **dégrade et rejette**, mais **le pod survit**. On monte en charge en ajoutant des pods.
+  - Java sature ses threads (plafond = 200 ÷ latence), puis son CPU et sa mémoire sur les gros contenus : à 500 ms et 1 Mo, **le pod a redémarré**. En production, c'est le comportement le plus dangereux.
+
+### 7.6 Traduction en ressources pour 1000 req/s, API à 2 s
+
+*Estimation par extrapolation linéaire, avec une marge de capacité de 20 %.*
+
+**Réponses de 1 Ko :**
+
+| Option | Pods | CPU total | RAM totale |
+|---|---|---|---|
+| Java Tomcat (cas 13) | ~12 | ~6–7 cœurs | **~8 Go** |
+| Node actuel (cas 14) | ~8 | ~9 cœurs | ~1,4 Go |
+| Node framework + undici (cas 15) | ~5 | ~5,5 cœurs | ~1 Go |
+| **Express pur + undici (cas 16)** | **~2–3** | **~2,5 cœurs** | **~0,6 Go** |
+
+**Réponses de 1 Mo :**
+
+| Option | Pods | CPU total | RAM totale |
+|---|---|---|---|
+| Java Tomcat (cas 19) | ~16 | ~30 cœurs | **~10,5 Go** |
+| Node framework, texte (cas 18) | ~25–40 | ~30–40 cœurs | ~4–6 Go |
+| **Express pur, streaming (cas 22)** | **~8** | **~10 cœurs** | **~1,2 Go** |
+
+**Nuance :** à 2 s et 1 Ko, Java consomme peu de CPU par requête, car ses threads attendent. Son coût réel est le **nombre de pods** imposé par le plafond de threads, et donc la **RAM**.
+
+### 7.7 Limites de ces mesures
+
+- **Java a été testé en configuration par défaut** : 200 threads Tomcat, tas JVM par défaut (25 % de la RAM du conteneur, sauf `-Xmx` explicite), sonde de vie standard. Les virtual threads et un tas plus grand pourraient relever son plafond ; ils n'ont pas été testés, l'étude portant en priorité sur Node.
+- **Les métriques CPU/RAM du pod Java manquent pour le cas 20** (push inactif) : le CPU vient de Grafana, la cause du redémarrage (OOM ou sonde de vie) n'est pas établie.
+- **Il n'y a eu qu'un run par cas.** Les écarts inférieurs à 10 % (disjoncteur, 500 ms contre 1 s pour Express, streaming à 500 ms contre 2 s) sont à confirmer.
+- **Les paliers de 100 req/s sont grossiers pour les tests à 1 Mo** : les ruptures tombent pendant les montées. Les capacités à 1 Mo sont données à ±25 %.
+- **À 1 Ko, Express décodait le JSON**, et le streaming n'a pas été testé à 1 Ko : la capacité d'Express à 1 Ko est probablement légèrement sous-estimée.
+- **Le request CPU de 100 m ne reflète pas la réalité** : les pods consomment 1 cœur ou plus. Sur un nœud chargé, les résultats seraient moins bons.
+- **Java n'a pas eu de vrai warm-up** : ses premiers paliers sont surestimés en CPU.
+
+---
+
+## 8. Axes d'amélioration
+
+### 8.1 BFF Node interne (par ordre de gain)
+
+| # | Action | Gain mesuré ou attendu | Effort |
+|---|---|---|---|
+| 1 | **Remplacer la lib HTTP interne par undici** (ou faire reposer la lib sur `undici.request()`) | **+60 %** de capacité à 1 Ko (mesuré) | faible |
+| 2 | **Ajouter un mode « relais de flux » au framework** pour les routes qui ne transforment pas la réponse | **×3 à ×5** sur les grosses réponses (mesuré en Express) | moyen |
+| 3 | **Profiler le framework** (`/bench/profile` sur `/fake-nothing` à 200 req/s) et alléger ce qui coûte ; vérifier `NODE_ENV=production` et l'absence d'agent APM (`/bench/env`) | jusqu'à **×2 à ×2,75** à 1 Ko (écart framework / Express) | moyen |
+| 4 | **Ne jamais décoder le JSON sans besoin** : relayer en texte ou en flux ; ne décoder que les champs utiles quand une transformation est nécessaire | **×5** à 1 Mo (mesuré) | faible |
+| 5 | **Désactiver l'ETag** (`app.set('etag', false)`) | faible à 1 Ko, notable sur les gros contenus | trivial |
+| 6 | **Garder le disjoncteur** et vérifier ses seuils (timeout inférieur à celui d'undici) | protection pour ~0,2 ms | — |
+
+### 8.2 Dimensionnement et exploitation des pods Node
+
+| Réglage | Valeur conseillée | Pourquoi |
+|---|---|---|
+| Request CPU | **~1000 m** | les pods consomment réellement 1 cœur ; 100 m n'est pas garanti sur un nœud chargé |
+| Limite RAM | **384 Mo** (1 Ko), **512 Mo** si API ≥ 2 s ou grosses réponses | la RAM monte avec les requêtes en vol (jusqu'à ~295 Mo mesurés) |
+| Replicas | pointe ÷ **400** (Express + undici) ou ÷ **200** (framework + undici) ; ÷ **120** à 1 Mo en streaming | garde une marge sous la capacité saine |
+| Autoscaling (HPA) | déclenchement à **~70 % d'un cœur** | la rupture est brutale au-delà de 1,2 cœur |
+| toobusy | seuil réglé pour rejeter vite avant la saturation | évite que tout ralentisse au lieu de rejeter quelques requêtes |
+
+### 8.3 Si Java reste dans le périmètre
+
+| Action | Effet attendu |
+|---|---|
+| Virtual threads (`spring.threads.virtual.enabled=true`, Java 21, Spring Boot ≥ 3.2) | lève le plafond de 200 ÷ latence |
+| Vérifier le pool de connexions du client HTTP sortant | sinon, il devient le nouveau plafond |
+| `-XX:MaxRAMPercentage=75` | évite un tas JVM trop petit pour les gros contenus |
+| Sonde de vie plus tolérante (timeout ~5 s, `failureThreshold` ~6) | évite que Kubernetes tue un pod simplement saturé |
+| Relais en flux (`StreamingResponseBody`, WebClient) | même gain potentiel que Node sur les gros contenus |
+
+### 8.4 Méthode de bench
+
+- **Attendre 3 à 5 minutes entre deux runs lourds**, et vérifier que le CPU du pod est revenu au repos.
+- **Ajouter un warm-up** (2 min pour Node, 5 min pour Java) avant les paliers.
+- **Affiner les paliers autour de la rupture** : pas de 25–50 req/s, et de 5–25 req/s à 1 Mo.
+- **Répéter 2 fois les cas clés** pour valider les écarts inférieurs à 10 %.
+- **Surveiller le CPU de l'API simulée** sur les tests à gros contenus.
+- **Vérifier que tous les pods testés poussent leurs métriques** avant chaque run (cas 20).
+- **Dimensionner les VUs de k6 sur la capacité attendue** (VUs ≈ débit × latence × 1,2), et non sur un palier maximal irréaliste : 13 200 VUs pré-alloués ont fait tomber le pod k6.
+
+---
+
+## 9. Verdict
+
+| Question | Réponse | Preuve |
+|---|---|---|
+| Node est-il plus lent que Java ? | **Non.** Node optimisé tient 1,5 à 6 fois plus par pod selon la latence, et 2 fois plus à 1 Mo en streaming. | cas 6, 13, 16, 19, 22 |
+| Et le BFF Node actuel ? | Moins bon que Java à 500 ms (×0,5), meilleur dès 2 s (×1,5). | cas 2, 6, 13, 14 |
+| Pourquoi le BFF Node actuel n'est-il pas meilleur ? | Framework interne (~1,5 ms) et lib HTTP interne (~2 ms). | cas 1, 3, 7 |
+| Quel client HTTP choisir ? | **undici `request()`** | ~1 ms, contre 2 ms (lib) et 2,5 ms (`fetch`) |
+| Comment relayer une grosse réponse ? | **En flux** (`pipeline(body, res)`), jamais en décodant le JSON sans besoin. | cas 17, 18, 21, 22 |
+| Faut-il garder le disjoncteur ? | **Oui** | ~0,2 ms par requête |
+| Que faire du framework interne ? | Le profiler, l'alléger, et lui ajouter un mode « relais de flux ». | ×2 à ×2,75 à 1 Ko ; ×3 à ×5 à 1 Mo |
+| La latence de l'API impacte-t-elle Node ? | **Non** (CPU identique, seule la RAM augmente). | cas 9, 10, 16 ; 4, 11, 15 ; 21, 22 |
+| La latence de l'API impacte-t-elle Java Tomcat ? | **Oui** : capacité = 200 ÷ latence. | cas 6, 12, 13 |
+| Que se passe-t-il à la rupture ? | Node dégrade et rejette, le pod survit. Java peut perdre le pod (gros contenus). | cas 20, 21, 22 |
+| Comment dimensionner un pod Node ? | Request ~1000 m, 384 à 512 Mo, replicas = pointe ÷ 400 (Express) ou ÷ 200 (framework). | cas 15, 16, 22 |
+
+---
+
+## 10. Prochaines étapes (focus Node)
+
+1. **Remplacer la lib HTTP interne par undici** dans le BFF Node interne (gain prouvé : +60 %).
+2. **Profiler le framework interne** (`/bench/profile`, `/bench/env`) pour identifier le coût fixe de ~1,5 ms.
+3. **Proposer un mode « relais de flux »** dans `sendResponse()` à l'équipe du framework.
+4. **Tester le streaming à 1 Ko** (Express) pour compléter la série.
+5. **Tester avec 3 pods** (Express + undici et framework + undici, à 1 s) pour vérifier que la capacité monte de façon linéaire.
+6. **Lancer un test d'endurance de 30 min** à 70 % de la capacité, pour vérifier la stabilité de la RAM et du GC.
